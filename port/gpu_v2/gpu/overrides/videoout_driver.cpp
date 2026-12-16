@@ -16,8 +16,12 @@
 #include "imgui/renderer/imgui_core.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "tlg_graphics.h"
+#include "tlg_settings.h"
 
+#include <algorithm>
 #include <atomic>
+#include <optional>
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
@@ -243,7 +247,7 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
     return 0;
 }
 
-void VideoOutDriver::Flip(const Request& req, u64 vblank_count) {
+void VideoOutDriver::Flip(const Request& req, u64 vblank_count, bool already_presented) {
     const u64 present_start = iss::timeline::enabled ? Common::Perf::NowNs() : 0;
     const u64 frame_address = iss::timeline::enabled
                                   ? reinterpret_cast<u64>(req.frame) : 0;
@@ -255,11 +259,14 @@ void VideoOutDriver::Flip(const Request& req, u64 vblank_count) {
                             static_cast<u64>(req.eop), static_cast<u64>(req.flip_arg),
                             frame_address);
     }
-    // Update HDR status before presenting.
-    presenter->SetHDR(req.port->is_hdr);
+    // ISS_PRESENT_ASAP: the picture may already be on screen; what follows is what the game sees.
+    if (!already_presented) {
+        // Update HDR status before presenting.
+        presenter->SetHDR(req.port->is_hdr);
 
-    // Present the frame.
-    presenter->Present(req.frame);
+        // Present the frame.
+        presenter->Present(req.frame);
+    }
     if (iss::timeline::enabled) {
         iss::timeline::Emit("vo_present_return", req.trace_id, vblank_count,
                             frame_address, frame_ready_tick,
@@ -408,6 +415,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .eop = is_eop,
             .trace_id = trace_id,
         });
+        requests_cv.notify_one(); // ISS_PRESENT_ASAP waits for it between vblanks
         if (iss::timeline::enabled) {
             iss::timeline::Emit("vo_queue_push", trace_id, 0,
                                 requests.size(), reinterpret_cast<u64>(frame),
@@ -458,22 +466,80 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // BB_FPS_LIMIT=n (launcher "FPS limit", 0 = off): a flip is taken only once 1/n s passed since
     // the last one (half a vblank of tolerance, so jitter does not cost a whole tick); the guest
     // waits for its queued flip, which paces the game itself.
-    const u32 frame_limit = EmulatorSettings.GetFrameLimit();
-    const auto min_flip_interval =
-        frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit) - vblank_period / 2
-                    : std::chrono::nanoseconds(0);
-    if (frame_limit) std::fprintf(stderr, "VIDEOOUT fps_limit=%u\n", frame_limit);
+    // Without BB_FPS_LIMIT, the in-game menu's "Frame rate limit" (tlg.ini fps_limit) applies,
+    // live, never above the engine rate the patches applied (renderer v2 ignored it before
+    // 2026-11-05: fps_limit=60 still ran at 90-115 FPS).
+    const u32 launcher_limit = EmulatorSettings.GetFrameLimit();
+    u32 frame_limit = ~0u;
+    auto min_flip_interval = std::chrono::nanoseconds(0);
     auto last_flip = std::chrono::steady_clock::time_point{};
     s32 seen_flip_rate = -1;
     bool was_paused = false;
+    // ISS_PRESENT_ASAP=1: a finished frame goes on screen when it is ready instead of at the next
+    // vblank tick (BB_VBLANK_HZ=240: 4.17 ms steps, so ~8.9 ms frames showed after 8.33 or
+    // 12.5 ms). The guest sees nothing new: flip status, flip events and the buffer label still
+    // change at the tick that would have taken the request (same flip rate and frame limit test),
+    // one flip per tick; the vblank ticks keep their rate. Only with a present that does not wait
+    // for the display (Mailbox, Immediate): with vsync or exclusive fullscreen (FIFO) a present
+    // blocks until a refresh, which would hold up the ticks. With a frame limit, a frame is shown
+    // early only if the limit's interval since the last shown frame had passed when it was ready;
+    // otherwise it waits for its tick as without the switch.
+    // The present must end before the next tick: it starts no later than the next tick minus a
+    // margin of twice the recent present time + 0.25 ms (0.3-1.5 ms).
+    const bool present_asap = [] {
+        const char* p = std::getenv("ISS_PRESENT_ASAP");
+        const bool on = p && p[0] == '1';
+        if (on) std::fprintf(stderr, "VIDEOOUT present_asap=1\n");
+        return on;
+    }();
+    // ISS_PRESENT_STATS=1 (diagnosis; also with ISS_PRESENT_ASAP=1): present thread counters every 10 s.
+    const bool present_stats = present_asap || [] {
+        const char* p = std::getenv("ISS_PRESENT_STATS");
+        return p && p[0] == '1';
+    }();
+    std::optional<Request> shown_early; // on screen, the guest not yet told
+    auto last_present = std::chrono::steady_clock::time_point{};
+    double present_ns_avg = 750'000.0; // recent present time (exponential average)
+    struct PresentStats {
+        u64 ticks{}, waits{}, early{}, at_tick{}, held_by_limit{}, no_early_mode{}, overruns{};
+        u64 present_ns{}, present_max{}, presents{}, margin_ns{}, tick_max{};
+        std::chrono::steady_clock::time_point since{};
+    } stats{};
+    const auto note_present = [&](std::chrono::steady_clock::time_point begin) {
+        const auto ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - begin)
+                                .count());
+        present_ns_avg = present_ns_avg * 0.9 + double(ns) * 0.1;
+        stats.present_ns += ns;
+        stats.present_max = std::max(stats.present_max, ns);
+        ++stats.presents;
+    };
     while (!token.stop_requested()) {
         timer.Start();
+        const auto tick_start = std::chrono::steady_clock::now();
         if (main_port.flip_rate != seen_flip_rate) {
             seen_flip_rate = main_port.flip_rate;
             std::fprintf(stderr, "VIDEOOUT flip_rate=%d (guest) forced=%d\n", seen_flip_rate,
                          forced_flip_rate);
         }
         const s32 flip_rate = forced_flip_rate >= 0 ? forced_flip_rate : main_port.flip_rate;
+        {
+            const auto& settings = TlgSettings::Get();
+            const u32 limit =
+                launcher_limit
+                    ? launcher_limit
+                    : u32(TlgGraphics::PresentLimit(
+                          settings.fps_limit.load(std::memory_order_relaxed),
+                          settings.applied_engine_fps.load(std::memory_order_relaxed)));
+            if (limit != frame_limit) {
+                frame_limit = limit;
+                min_flip_interval = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit) -
+                                                      vblank_period / 2
+                                                : std::chrono::nanoseconds(0);
+                std::fprintf(stderr, "VIDEOOUT fps_limit=%u%s\n", frame_limit,
+                             launcher_limit ? " (BB_FPS_LIMIT)" : " (menu)");
+            }
+        }
 
         const bool paused = DebugState.IsGuestThreadsPaused();
         if (iss::timeline::enabled && paused != was_paused) {
@@ -493,7 +559,20 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         u64 presented_trace_id{};
         const bool limit_ok =
             frame_limit == 0 || std::chrono::steady_clock::now() - last_flip >= min_flip_interval;
-        if (vblank_status.count % (flip_rate + 1) == 0 && limit_ok) {
+        const bool flip_due = vblank_status.count % (flip_rate + 1) == 0 && limit_ok;
+        if (shown_early) {
+            // Already on screen: the guest is told at the tick that would have taken it without
+            // ISS_PRESENT_ASAP (same flip rate and frame limit test).
+            if (flip_due) {
+                presented_trace_id = shown_early->trace_id;
+                last_flip = std::chrono::steady_clock::now();
+                Flip(*shown_early, vblank_count, true);
+                shown_early.reset();
+                FRAME_END;
+            } else {
+                ++stats.held_by_limit;
+            }
+        } else if (flip_due) {
             u64 queue_depth{};
             const auto request = receive_request(vblank_count, flip_rate,
                                                  queue_depth);
@@ -507,8 +586,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 }
             } else {
                 presented_trace_id = request.trace_id;
-                last_flip = std::chrono::steady_clock::now();
+                const auto present_begin = std::chrono::steady_clock::now();
+                last_flip = present_begin;
+                last_present = present_begin;
                 Flip(request, vblank_count);
+                if (present_stats) {
+                    note_present(present_begin);
+                    ++stats.at_tick;
+                }
                 FRAME_END;
             }
         }
@@ -547,7 +632,82 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                                 vblank_event_count);
         }
 
+        // ISS_PRESENT_ASAP: until shortly before the next tick, show a frame the next flip tick
+        // would take. The wait and the present are inside this tick's interval, so timer.End()
+        // keeps the vblank rate.
+        const bool early_mode = present_asap && presenter->PresentsWithoutWait();
+        if (present_asap && !early_mode) ++stats.no_early_mode;
+        if (early_mode && !shown_early && vblank_status.count % (flip_rate + 1) == 0) {
+            const auto margin = std::chrono::nanoseconds(
+                std::clamp<s64>(s64(2.0 * present_ns_avg) + 250'000, 300'000, 1'500'000));
+            stats.margin_ns += u64(margin.count());
+            ++stats.waits;
+            auto deadline = tick_start + vblank_period - margin;
+            // With a frame limit: not before the limit's interval since the last shown frame.
+            const auto earliest = frame_limit ? last_present + std::chrono::nanoseconds(
+                                                                  1000000000 / frame_limit) -
+                                                    std::chrono::microseconds(250)
+                                              : std::chrono::steady_clock::time_point{};
+            bool take = false;
+            if (earliest < deadline) {
+                std::unique_lock lk{mutex};
+                if (requests_cv.wait_until(lk, deadline, [this] { return !requests.empty(); })) {
+                    take = true;
+                }
+            }
+            if (take && frame_limit && std::chrono::steady_clock::now() < earliest) {
+                // A frame that came before the limit allows is left to its tick (as without
+                // ISS_PRESENT_ASAP): no wait inside the tick, which would put the present
+                // close to the next tick (120 cap: 159 late ticks per 100 s, fp1-cap120-on).
+                take = false;
+                ++stats.held_by_limit;
+            }
+            if (take) {
+                std::scoped_lock lk{mutex};
+                if (!requests.empty()) {
+                    shown_early = requests.front();
+                    requests.pop();
+                }
+            }
+            if (shown_early) {
+                const auto present_begin = std::chrono::steady_clock::now();
+                presenter->SetHDR(shown_early->port->is_hdr);
+                presenter->Present(shown_early->frame);
+                last_present = present_begin;
+                note_present(present_begin);
+                ++stats.early;
+            }
+        }
+
         timer.End();
+        if (present_stats) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto tick_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         now - tick_start)
+                                         .count());
+            ++stats.ticks;
+            stats.tick_max = std::max(stats.tick_max, tick_ns);
+            stats.overruns += tick_ns > u64(vblank_period.count());
+            if (stats.since == std::chrono::steady_clock::time_point{}) stats.since = now;
+            if (now - stats.since >= std::chrono::seconds(10)) {
+                std::fprintf(stderr,
+                             "PRESENT_STATS asap=%d early_mode=%d ticks=%llu early=%llu at_tick=%llu "
+                             "held_by_limit=%llu no_early_mode=%llu present_avg_us=%.0f "
+                             "present_max_us=%.0f margin_avg_us=%.0f tick_overruns=%llu "
+                             "tick_max_us=%.0f\n",
+                             int(present_asap), int(early_mode), (unsigned long long)stats.ticks,
+                             (unsigned long long)stats.early, (unsigned long long)stats.at_tick,
+                             (unsigned long long)stats.held_by_limit,
+                             (unsigned long long)stats.no_early_mode,
+                             stats.presents ? double(stats.present_ns) / 1e3 / double(stats.presents)
+                                            : 0.0,
+                             double(stats.present_max) / 1e3,
+                             stats.waits ? double(stats.margin_ns) / 1e3 / double(stats.waits) : 0.0,
+                             (unsigned long long)stats.overruns, double(stats.tick_max) / 1e3);
+                stats = PresentStats{};
+                stats.since = now;
+            }
+        }
     }
 }
 

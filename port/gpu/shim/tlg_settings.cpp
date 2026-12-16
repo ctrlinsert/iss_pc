@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cctype>
 #include "tlg_settings.h"
+#include "smoke_dash_preference.h"
+#include "tlg_ini_atomic.h"
 #include "tlg_orbs.h"
 #include "tlg_graphics.h"
 #include "tlg_view.h"
+#include "tlg_quality.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
 
 namespace TlgSettings {
 
 namespace {
+std::atomic<bool> smoke_preferences_ready{false};
+
+std::atomic<bool> settings_read_failed{false};
 
 const char* Path() {
     const char* env = std::getenv("TLG_CONFIG");
@@ -91,6 +99,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.menu_key_map = value;
         return;
     }
+    if (key == "key_binds") {
+        SetKeyBinds(value);
+        return;
+    }
     if (key == "dlss_dll_dir") {
         v.dlss_dll_dir = value;
         return;
@@ -151,6 +163,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.display_mode = TlgGraphics::ParseDisplayMode(value);
     } else if (key == "vsync") {
         v.vsync = i != 0;
+    } else if (key == "vsync_relaxed") {
+        v.vsync_relaxed = i != 0;
+    } else if (key == "hdr_boost") {
+        v.hdr_boost = i != 0;
+    } else if (key == "hdr_boost_strength") {
+        v.hdr_boost_strength = std::clamp(value.empty() ? 150 : i, 110, 300);
     } else if (key == "fps_limit") {
         v.fps_limit = TlgGraphics::ParseFpsLimit(i);
     } else if (key == "async_shaders") {
@@ -164,7 +182,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "frames_queued") {
         v.frames_queued = TlgGraphics::ParseFramesQueued(value.empty() ? -1 : i);
     } else if (key == "iss_native_output") {
-        v.iss_native_output = std::clamp(i,0,7); // ISS_NATIVE_PRESETS-1: 7 is the custom size
+        v.iss_native_output = std::clamp(i,0,9); // ISS_NATIVE_PRESETS-1: 7 is the custom size
     } else if (key == "iss_native_width") {
         v.iss_native_width = std::clamp(i,0,15360);
     } else if (key == "iss_native_height") {
@@ -183,6 +201,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.iss_power_glow=std::clamp(f,0.5f,3.0f);
     } else if (key == "iss_power_instant") {
         v.iss_power_instant=i!=0;
+    } else if (key == "iss_pad_speaker") {
+        v.iss_pad_speaker=i!=0;
+    } else if (key == "iss_unlimited_smoke_dash") {
+        v.iss_unlimited_smoke_dash=SmokePreference::Parse(value);
     } else if (key == "iss_power_switch_enabled") {
         v.iss_power_switch_enabled=i!=0;
     } else if (key == "iss_power_key_smoke" || key == "iss_power_key_neon" || key == "iss_power_key_video" || key == "iss_power_key_concrete") {
@@ -217,7 +239,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     } else if (key == "quality_target_fps") {
         v.quality_target_fps = i <= 0 ? 0 : std::clamp(i, 20, 240);
     } else if (key == "quality_floor") {
-        v.quality_floor = std::clamp(i, 0, 14);
+        v.quality_floor = std::clamp(i, 0, TlgQuality::MaxLevel);   // 12 since 2026-11-23 (tlg_quality.h)
     } else if (key == "draw_budget") {
         v.draw_budget = std::clamp(i, 10, 100);
     } else if (key == "dyn_cull") {
@@ -256,21 +278,43 @@ Values& Get() {
     return values;
 }
 
+static std::mutex& KeyBindsLock() {
+    static std::mutex lock;
+    return lock;
+}
+std::string KeyBinds() {
+    std::scoped_lock guard{KeyBindsLock()};
+    return Get().key_binds;
+}
+void SetKeyBinds(const std::string& value) {
+    std::scoped_lock guard{KeyBindsLock()};
+    Get().key_binds = value;
+}
+
 void Load() {
+    smoke_preferences_ready.store(false);
     auto& v = Get();
-    if (FILE* file = std::fopen(Path(), "r")) {
-        char line[1024]; // key_map can be long
-        while (std::fgets(line, sizeof(line), file)) {
-            std::string text{line};
+    v.iss_unlimited_smoke_dash=false;
+    std::string contents;
+    bool exists = false;
+    const bool readable = TlgIni::Read(TlgIni::ConfigPath("TLG_CONFIG", "tlg.ini"), contents, exists);
+    settings_read_failed.store(!readable);
+    if (readable && exists) {
+        std::istringstream input(contents);
+        std::string text;
+        while (std::getline(input, text)) {
             text.erase(text.find_last_not_of(" \t\r\n") + 1);
             const auto eq = text.find('=');
             if (text.empty() || text[0] == '#' || eq == std::string::npos) {
                 continue;
             }
-            Set(v, text.substr(0, eq), text.substr(eq + 1));
+            Set(v, TlgIni::Key(text), text.substr(eq + 1));
         }
-        std::fclose(file);
         std::printf("Settings: %s\n", Path());
+    } else {
+        if (!readable) std::fprintf(stderr, "Settings: read failed; saves disabled until successful reload\n");
+        // A new installation (no tlg.ini yet): Borderless, the recommended mode.
+        v.display_mode = TlgGraphics::Borderless;
     }
     // Environment overrides (scripts, A/B tests).
     if (const char* env = std::getenv("TLG_UPSCALER")) {
@@ -304,6 +348,11 @@ void Load() {
             Set(v, key, value);
         }
     }
+    // TLG_OVERLAY_ITEMS=<mask>: the overlay's items (TlgPerfStats::Item bits; 127 = all), e.g. for
+    // the benchmark, which shows every statistic.
+    if (const char* items = std::getenv("TLG_OVERLAY_ITEMS"); items && items[0]) {
+        v.overlay_items = unsigned(std::strtoul(items, nullptr, 0)) & TlgPerfStats::AllItems;
+    }
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
@@ -316,6 +365,7 @@ void Load() {
                                                  : v.engine_fps.load();
     v.startup_deferred_readback = v.deferred_readback;
     v.startup_stale_readback = v.stale_readback;
+    smoke_preferences_ready.store(true, std::memory_order_release);
 }
 
 bool GraphicsNeedRestart() {
@@ -374,14 +424,19 @@ bool ResolutionNeedsRestart() {
 }
 
 void Save() {
+    if (settings_read_failed.load()) {
+        std::fprintf(stderr, "Settings: cannot save after failed configuration read\n");
+        return;
+    }
     const auto& v = Get();
-    FILE* file = std::fopen(Path(), "w");
+    FILE* file = std::tmpfile(); // Serialize without touching the player file.
     if (!file) {
         std::printf("Settings: cannot write %s\n", Path());
         return;
     }
+    std::unique_ptr<FILE, int(*)(FILE*)> output(file, &std::fclose);
     std::fprintf(file,
-                 "# tlg settings (in-game menu: Insert / R3+L2)\n"
+                 "# tlg settings (in-game menu: F1 / R3+L2)\n"
                  "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
                  "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
                  "debug_view=%d\nshow_fps=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n",
@@ -400,7 +455,9 @@ void Save() {
     std::fprintf(file, "iss_temporal_backend=%d\ndlss_dll_dir=%s\n", v.iss_temporal_backend.load(), v.dlss_dll_dir.c_str());
     std::fprintf(file,"iss_power_switch_enabled=%d\niss_power_key_smoke=%d\niss_power_key_neon=%d\niss_power_key_video=%d\niss_power_key_concrete=%d\n",
         int(v.iss_power_switch_enabled.load()),v.iss_power_keys[0].load(),v.iss_power_keys[1].load(),v.iss_power_keys[2].load(),v.iss_power_keys[3].load());
+    std::fprintf(file,"iss_unlimited_smoke_dash=%d\n",int(v.iss_unlimited_smoke_dash.load()));
     std::fprintf(file,"iss_power_instant=%d\n",int(v.iss_power_instant.load()));
+    std::fprintf(file,"iss_pad_speaker=%d\n",int(v.iss_pad_speaker.load()));
     std::fprintf(file,"iss_power_glow=%.2f\n",v.iss_power_glow.load());
     std::fprintf(file, "red_orb_multiplier=%.3f\n", v.red_orb_multiplier.load());
     std::fprintf(file, "damage_dealt=%.3f\n", v.damage_dealt.load());
@@ -435,6 +492,9 @@ void Save() {
                  int(v.restart_unconfirmed.load()));
     std::fprintf(file, "sensor_aim=%d\ngraffiti_guide_seen=%d\n", v.sensor_aim.load(),
                  int(v.graffiti_guide_seen.load()));
+    std::fprintf(file, "vsync_relaxed=%d\n", int(v.vsync_relaxed.load()));
+    std::fprintf(file, "hdr_boost=%d\nhdr_boost_strength=%d\n", int(v.hdr_boost.load()),
+                 v.hdr_boost_strength.load());
     std::fprintf(file,
                  "lod_scale=%.3f\nregion_lod=%.3f\nregion_fade=%.3f\nnear_clip=%.3f\nfar_clip=%.0f\n"
                  "mip_lod_bias=%.3f\nlod_bands=%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\ndyn_cull=%d\ndraw_budget=%d\nquality_floor=%d\nquality_target_fps=%d\n",
@@ -458,10 +518,41 @@ void Save() {
                  int(v.rumble.load()), v.key_map.c_str());
     if (!v.menu_key_map.empty()) std::fprintf(file, "menu_key_map=%s\n", v.menu_key_map.c_str());
     if (!v.native_key_map.empty()) std::fprintf(file, "native_key_map=%s\n", v.native_key_map.c_str());
+    std::fprintf(file, "key_binds=%s\n", KeyBinds().c_str());
     // Read by run.sh at start.
     std::fprintf(file, "live_resolution=%s\n", v.live_resolution < 0 ? "auto"
                                                   : v.live_resolution ? "1" : "0");
-    std::fclose(file);
+    // Menu-owned optional keys must also be removed when reset to automatic.
+    std::set<std::string> optional_owned;
+    for (int n = 1; n <= kBackportPrefs; ++n) {
+        char key[16]; std::snprintf(key, sizeof(key), "bp%02d", n);
+        optional_owned.insert(key);
+    }
+    for (const auto* key : kExtraKeys) optional_owned.insert(key);
+    // Retired menu preferences (deleted mouse-emulation keys; tests/test_graphics_settings.cpp,
+    // test_qt_screens_a.py): no writer produces them any more and the old full rewrite dropped
+    // them, so the menu keeps owning them and Save still removes them. All other keys are kept.
+    for (const char* key : {"mouse_smoothing", "mouse_accel", "mouse_deadzone"}) optional_owned.insert(key);
+    // The menu owns the whole two-digit backport namespace: a stale or out-of-range bpNN
+    // (test_graphics_settings: bp99) is dropped, as the old full rewrite did.
+    for (int n = 0; n <= 99; ++n) {
+        char key[8]; std::snprintf(key, sizeof(key), "bp%02d", n);
+        optional_owned.insert(key);
+    }
+    bool ok = std::fflush(file) == 0 && !std::ferror(file);
+    if (ok) ok = std::fseek(file, 0, SEEK_SET) == 0;
+    std::string serialized;
+    char chunk[4096];
+    while (ok) {
+        const auto count = std::fread(chunk, 1, sizeof(chunk), file);
+        serialized.append(chunk, count);
+        if (count < sizeof(chunk)) { ok = !std::ferror(file); break; }
+    }
+    if (std::fclose(output.release()) != 0) ok = false;
+    try {
+        if (ok) ok = TlgIni::Save(TlgIni::ConfigPath("TLG_CONFIG", "tlg.ini"), serialized, optional_owned);
+    } catch (const std::exception&) { ok = false; }
+    if (!ok) std::fprintf(stderr, "Settings: cannot save %s\n", Path());
 }
 
 float PresetScale(int preset) {
@@ -480,9 +571,26 @@ const char* UpscalerName(int upscaler) {
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
 }
 
+
+bool SaveUnlimitedSmokeDash(bool enabled) {
+    if(settings_read_failed.load())return false;
+    try {
+        if(!TlgIni::Save(TlgIni::ConfigPath("TLG_CONFIG","tlg.ini"),enabled?"iss_unlimited_smoke_dash=1\n":"iss_unlimited_smoke_dash=0\n",{}))return false;
+    } catch(const std::exception&) { return false; }
+    Get().iss_unlimited_smoke_dash=enabled;
+    return true;
+}
+int SmokePreferenceForRuntime() {
+    return smoke_preferences_ready.load(std::memory_order_acquire)?int(Get().iss_unlimited_smoke_dash.load()):-1;
+}
+
 } // namespace TlgSettings
+/* Controller-speaker sounds on/off, read by the audio runtime every block (switchable mid-game). */
+extern "C" int tlggpu_pad_speaker_enabled(void){return TlgSettings::Get().iss_pad_speaker.load(std::memory_order_relaxed)?1:0;}
 extern "C" void tlggpu_power_wheel_settings(int *enabled,int keys[4],int *instant){
     auto &s=TlgSettings::Get();*enabled=int(s.iss_power_switch_enabled.load());
     *instant=int(s.iss_power_instant.load());
     for(int i=0;i<4;i++)keys[i]=s.iss_power_keys[i].load();
 }
+
+extern "C" int tlggpu_smoke_dash_preference(void){return TlgSettings::SmokePreferenceForRuntime();}

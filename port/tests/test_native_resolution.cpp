@@ -52,9 +52,9 @@ int main(int argc,char** argv){
     assert(shared_cases()>=60);
     IssNativeConfig fresh;
     assert(iss_native_config(nullptr,&fresh));
-    assert(fresh.output==0 && fresh.percent==100 && fresh.ui_16_9==1 && fresh.hud_edges==0);
-    FILE* legacy=tmpfile();assert(legacy);fputs("iss_native_ui_16_9=0\niss_native_hud_edges=1\n",legacy);rewind(legacy);
-    assert(iss_native_config(legacy,&fresh)&&fresh.ui_16_9==0&&fresh.hud_edges==1);fclose(legacy);
+    assert(fresh.output==0 && fresh.percent==100 && fresh.ui_16_9==0 && fresh.hud_edges==1); // 2026-11-07 defaults
+    FILE* legacy=tmpfile();assert(legacy);fputs("iss_native_ui_16_9=1\niss_native_hud_edges=0\n",legacy);rewind(legacy);
+    assert(iss_native_config(legacy,&fresh)&&fresh.ui_16_9==1&&fresh.hud_edges==0);fclose(legacy);
     IssNativePlan p;
     iss_native_set_custom(5120,2160);   // 5K2K: the custom slot runs the same checks as the presets
     for(int output=1;output<ISS_NATIVE_PRESETS;output++){
@@ -88,13 +88,16 @@ int main(int argc,char** argv){
     for(auto wh:{std::pair<unsigned,unsigned>{1920,1200},{5121,2160},{1024,576},{15362,4320},{0,2160},{3840,4322}}){
         iss_native_set_custom(wh.first,wh.second);assert(!iss_native_plan({7,100,1},&p));   // 16:10, odd, small, large
     }
-    for(auto c:{IssNativeConfig{0,100,1},{7,100,1},{8,100,1},{3,0,1},{3,201,1},{3,100,2},{6,150,1}})assert(!iss_native_plan(c,&p));
+    for(auto c:{IssNativeConfig{0,100,1},{7,100,1},{10,100,1},{3,0,1},{3,201,1},{3,100,2},{6,150,1}})assert(!iss_native_plan(c,&p));
     FILE* custom=tmpfile();assert(custom);fputs("iss_native_output=7\niss_native_width=3840\niss_native_height=1600\n",custom);rewind(custom);
     {IssNativeConfig cc;assert(iss_native_config(custom,&cc) && cc.output==7);fclose(custom);
      assert(iss_native_plan(cc,&p) && p.width==3840 && p.height==1600);}
     custom=tmpfile();assert(custom);fputs("iss_native_width=20000\n",custom);rewind(custom);
     {IssNativeConfig cc;assert(!iss_native_config(custom,&cc));fclose(custom);}
     iss_native_set_custom(0,0);
+    // 8/9: upstream's 1080-line ultrawides; their HUD canvas is the display's width at 1080 lines.
+    assert(iss_native_plan({8,100,1},&p) && p.width==2560 && p.height==1080 && p.ui_width==2560 && p.ui_height==1080);
+    assert(iss_native_plan({9,100,1},&p) && p.width==3840 && p.height==1080 && p.ui_width==3840 && p.light_entries==0x320000);
     FILE* f=tmpfile();assert(f);fputs("iss_native_output=5\niss_native_percent=100\niss_native_hud_edges=0\n",f);rewind(f);
     IssNativeConfig c;assert(iss_native_config(f,&c) && c.output==5 && c.percent==100 && c.hud_edges==0);fclose(f);
     f=tmpfile();assert(f);fputs("iss_native_output=3\niss_native_percent=100oops\n",f);rewind(f);assert(!iss_native_config(f,&c));fclose(f);

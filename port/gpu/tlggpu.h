@@ -64,6 +64,8 @@ void tlggpu_save_toast(int kind);
 int tlggpu_overlay_captures_input(void);
 /* A short message at the top of the screen (any thread). */
 void tlggpu_overlay_notice(const char *text, float seconds);
+/* Benchmark panel: state 0 off, 1 running, 2 finished; progress 0..1. */
+void tlggpu_bench_status(int state, float progress, const char *scene, const char *title);
 /* Guest memcpy (src) / memset (src NULL, fill) into GPU-modified memory without a fault or a
  * GPU wait (TLG_WRITE_MERGE=1); 0: the caller writes normally. */
 int tlggpu_cpu_write(void *dst, const void *src, int fill, uint64_t size);
@@ -104,6 +106,7 @@ typedef struct {
     char key_map[512];
     char menu_key_map[512];     /* tlg.ini menu_key_map: the menu keys (runtime_pad.c menu_map) */
     char native_key_map[512];   /* tlg.ini native_key_map: the native action keys (runtime_pad.c native_map) */
+    char key_binds[1024];       /* tlg.ini key_binds: the in-game bindings window (applied after key_map) */
 } TlgGpuInputSettings;
 void tlggpu_input_settings(TlgGpuInputSettings *settings);
 /* Touchpad mode of the mouse (runtime_pad.c): while active, a small touchpad with the virtual

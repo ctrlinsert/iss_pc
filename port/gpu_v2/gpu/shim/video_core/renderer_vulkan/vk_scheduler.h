@@ -35,6 +35,56 @@ namespace Vulkan {
 class Instance;
 class CommandRecorder;
 
+/// ISS_UPLOAD_PREPASS (RENDERER-V3 T1, default off): upload copies that would otherwise end an open render pass,
+/// moved in front of that pass. The pass's begin command (recorded by the command processor, replayed later by the
+/// recording thread) replays this list first: a full memory barrier (after everything recorded before the pass),
+/// the copies, a full memory barrier (before everything after them), then begins the pass. The command processor
+/// adds a copy only while the begin has not been replayed (sealed) and only when no command since the last barrier
+/// flush (hence nothing in this pass: a flush ends the pass) has read or written the destination range.
+struct PassPrologue {
+    struct Copy {
+        vk::Buffer src, dst;
+        vk::BufferCopy region;
+    };
+    std::mutex mutex;
+    bool sealed{};
+    std::vector<Copy> copies;
+    void Replay(vk::CommandBuffer c) {
+        std::scoped_lock lock{mutex};
+        sealed = true;
+        if (copies.empty()) return;
+        const vk::MemoryBarrier2 before{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+        };
+        c.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+        for (const auto& copy : copies) c.copyBuffer(copy.src, copy.dst, copy.region);
+        const vk::MemoryBarrier2 after{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        c.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    }
+};
+
+/// ISS_NATIVE_PASSES_SAFE_CMD (default on): held around the native segments' command pool
+/// operations (allocate, reset, begin, end, free) and around executing one of their secondaries
+/// into a primary. NVIDIA's driver faulted in vkResetCommandBuffer of a segment's secondary
+/// (nvoglv64+0xdac501, a read of 0x50) while the recorder thread executed others.
+std::mutex& SecondaryPoolMutex();
+bool SecondaryPoolSafe();
+/// Executes a segment's secondary, under the mutex when safe. With ISS_NATIVE_PASSES_CMD_STATS=1 it
+/// counts the calls, the time waited for the mutex and the time inside the driver (totals).
+void ExecuteSegmentSecondary(vk::CommandBuffer primary, vk::CommandBuffer secondary);
+struct SecondaryExecStats {
+    std::atomic<unsigned long long> calls, wait_ns, execute_ns;
+};
+SecondaryExecStats& ExecStats();
+
 struct RenderAttachment {
     vk::ImageView image_view;
     vk::ImageLayout image_layout;
@@ -584,6 +634,14 @@ public:
         }
     }
 
+    /// ISS_UPLOAD_QUEUE: the commands recorded so far copy data the copy engine writes (timeline
+    /// semaphore tick): the submission's transfers wait for it (its other work does not).
+    void AddUploadWait(vk::Semaphore semaphore, u64 tick) noexcept {
+        AssertCpRecordingLane();
+        upload_wait.semaphore = semaphore;
+        upload_wait.tick = std::max(upload_wait.tick, tick);
+    }
+
     /// Sets the function waiting for the work given to RequireBeforeSubmit (called under
     /// submit_mutex, before each submission depending on it).
     void SetSubmitDependency(std::function<void(u64)>&& wait) {
@@ -597,9 +655,32 @@ public:
     }
 
     /// Whether a rendering scope is open in the current command buffer.
+    /// ISS_UPLOAD_PREPASS: the open pass's prologue (null: none, e.g. a directly recorded pass).
+    [[nodiscard]] PassPrologue* CurrentPrologue() const noexcept {
+        return is_rendering ? pass_prologue.get() : nullptr;
+    }
+    static bool UploadPrepassEnabled();
+
     [[nodiscard]] bool IsRendering() const noexcept {
         return is_rendering;
     }
+
+    /// ISS_NATIVE_PASS_MERGE: a native segment leaves its secondary-buffer rendering open, so the
+    /// next segment on the same targets executes in it (BeginSecondaryRendering reuses it).
+    /// Anything else recorded first (DirectCommandBuffer, Stream, CommandBuffer) closes it: such a
+    /// rendering allows nothing but executes.
+    void KeepSecondaryOpen() noexcept {
+        merged_secondary_open =
+            is_rendering &&
+            rendering_flags == vk::RenderingFlagBits::eContentsSecondaryCommandBuffers;
+    }
+    [[nodiscard]] bool SecondaryOpenFor(const RenderState& state) const noexcept {
+        return merged_secondary_open && render_state == state;
+    }
+    /// Executes a native segment's secondary in the open secondary-buffer rendering.
+    void ExecuteSecondary(vk::CommandBuffer secondary);
+    /// Closes the rendering KeepSecondaryOpen left open (the merge guard).
+    void CloseMergedSecondary();
 
     /// Sets the object notified of rendering scope changes (nullptr: none).
     void SetRenderingObserver(RenderingObserver* observer) noexcept {
@@ -629,6 +710,9 @@ public:
     /// recording thread (Stream()). For CommandRecorder.
     [[nodiscard]] vk::CommandBuffer DirectCommandBuffer() const noexcept {
         AssertCpRecordingLane();
+        if (merged_secondary_open) [[unlikely]] {
+            const_cast<Scheduler*>(this)->CloseMergedSecondary();
+        }
         session_used = true;
         return direct_cmdbuf;
     }
@@ -656,6 +740,37 @@ public:
     /// gpu_profile = 2: GPU timestamps around a compute dispatch, counted for its shader.
     void ProfileDispatchBegin(u64 shader_hash);
     void ProfileDispatchEnd();
+    /// gpu_profile = 3: GPU timestamps just outside a render pass (BeginRenderingScope /
+    /// EndRendering), counted by its target size, attachments and secondary-buffer mode.
+    void ProfilePassBegin(u64 key);
+    void ProfilePassEnd();
+    /// gpu_profile = 4: the fragment shader of a graphics pipeline being bound (pass labels).
+    void ProfilePassShader(u64 fragment_hash);
+    /// gpu_profile = 4: what the command processor records between its timed passes and
+    /// dispatches (CommandRecorder), so each untimed GPU gap carries what ran in it.
+    enum ProfileNoteKind : u32 {
+        NoteBarrier, NoteCopyBuffer, NoteBufferToImage, NoteImageToBuffer, NoteCopyImage,
+        NoteResolve, NoteClear, NoteFillUpdate, NoteQuery, NoteDispatch, NoteKinds
+    };
+    void ProfileNote(u32 kind, u32 image_barriers = 0) noexcept {
+        if (profile_notes) {
+            profile_note_kinds |= 1u << kind;
+            profile_note_barriers += image_barriers;
+        }
+    }
+    bool profile_notes{};
+    u32 profile_note_kinds{};
+    u32 profile_note_barriers{};
+
+    /// ISS_BARRIER_TRACE=1 (diagnostic, off by default): which code records each pipeline
+    /// barrier through CommandRecorder, what it synchronizes and what work is around it,
+    /// reported every 5 s as BARRIER_TRACE lines (caller = exe offset, for llvm-symbolizer).
+    enum TraceKind : u32 { TraceBeginRendering = NoteKinds, TraceEndRendering, TraceKindCount };
+    bool barrier_trace{};
+    void TraceBarrier(const vk::DependencyInfo& info, void* caller);
+    void TraceWork(u32 kind);
+    /// ISS_BARRIER_TRACE: a buffer copy, its total bytes and region count (COPY_TRACE lines).
+    void TraceCopy(u64 bytes, u32 regions, void* caller);
 
     /// gpu_profile: reads the timestamps of the submissions the GPU has finished (command
     /// processor thread, once per guest frame).
@@ -759,6 +874,7 @@ private:
         u64 tick;
     };
     boost::container::static_vector<CrossWait, 3> cross_waits;
+    CrossWait upload_wait{}; ///< ISS_UPLOAD_QUEUE: see AddUploadWait.
     std::mutex submitted_mutex;
     std::condition_variable submitted_cv;
     DynamicState dynamic_state;
@@ -788,6 +904,8 @@ private:
     vk::RenderingFlags rendering_flags{}; ///< of the open rendering scope
     void BeginRenderingScope(const RenderState& new_state);
     bool is_rendering = false;
+    std::shared_ptr<PassPrologue> pass_prologue; ///< ISS_UPLOAD_PREPASS (command processor)
+    bool merged_secondary_open = false; ///< ISS_NATIVE_PASS_MERGE (KeepSecondaryOpen).
     RenderingObserver* rendering_observer{};
     tracy::VkCtxScope* profiler_scope{};
 
@@ -833,6 +951,23 @@ class CommandRecorder {
 public:
     explicit CommandRecorder(Scheduler& scheduler_) noexcept : scheduler{&scheduler_} {}
     explicit CommandRecorder(vk::CommandBuffer cmdbuf) noexcept : fixed{cmdbuf} {}
+
+    /// gpu_profile = 4: what kind of untimed GPU work this records (Scheduler::ProfileNote).
+    void Note(u32 kind, u32 image_barriers = 0) const noexcept {
+        if (scheduler) {
+            scheduler->ProfileNote(kind, image_barriers);
+            if (scheduler->barrier_trace && kind != Scheduler::NoteBarrier) {
+                scheduler->TraceWork(kind);
+            }
+        }
+    }
+
+    /// ISS_BARRIER_TRACE: work that is not a Note() kind (render pass begin / end).
+    void TraceWork(u32 kind) const {
+        if (scheduler && scheduler->barrier_trace) {
+            scheduler->TraceWork(kind);
+        }
+    }
 
     /// A bound state of the command buffer changes (BindCache::epoch).
     void NoteBind() const noexcept {
@@ -1030,14 +1165,20 @@ public:
     }
 
     void dispatch(u32 x, u32 y, u32 z) const {
+        Note(Scheduler::NoteDispatch);
         Record([=](vk::CommandBuffer c) { c.dispatch(x, y, z); });
     }
 
     void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+        Note(Scheduler::NoteDispatch);
         Record([=](vk::CommandBuffer c) { c.dispatchIndirect(buffer, offset); });
     }
 
     void pipelineBarrier2(const vk::DependencyInfo& info) const {
+        Note(Scheduler::NoteBarrier, info.imageMemoryBarrierCount);
+        if (scheduler && scheduler->barrier_trace) {
+            scheduler->TraceBarrier(info, __builtin_return_address(0));
+        }
         if (const vk::CommandBuffer c = Direct()) {
             c.pipelineBarrier2(info);
             return;
@@ -1052,6 +1193,7 @@ public:
     }
 
     void beginRendering(const vk::RenderingInfo& info) const {
+        TraceWork(Scheduler::TraceBeginRendering);
         if (const vk::CommandBuffer c = Direct()) {
             c.beginRendering(info);
             return;
@@ -1064,12 +1206,34 @@ public:
         s.Record([copy](vk::CommandBuffer c) { c.beginRendering(copy); });
     }
 
+    /// ISS_UPLOAD_PREPASS: as beginRendering, after the prologue's copies (stream sessions only).
+    void beginRenderingWithPrologue(const vk::RenderingInfo& info,
+                                    std::shared_ptr<PassPrologue> prologue) const {
+        TraceWork(Scheduler::TraceBeginRendering);
+        CommandStream& s = scheduler->Stream();
+        vk::RenderingInfo copy = info;
+        copy.pColorAttachments = s.Copy(info.pColorAttachments, info.colorAttachmentCount);
+        copy.pDepthAttachment = s.Copy(info.pDepthAttachment, info.pDepthAttachment ? 1 : 0);
+        copy.pStencilAttachment = s.Copy(info.pStencilAttachment, info.pStencilAttachment ? 1 : 0);
+        s.Record([copy, prologue = std::move(prologue)](vk::CommandBuffer c) {
+            prologue->Replay(c);
+            c.beginRendering(copy);
+        });
+    }
+
     void endRendering() const {
+        TraceWork(Scheduler::TraceEndRendering);
         Record([](vk::CommandBuffer c) { c.endRendering(); });
     }
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
                     vk::ArrayProxy<const vk::BufferCopy> const& regions) const {
+        Note(Scheduler::NoteCopyBuffer);
+        if (scheduler && scheduler->barrier_trace) {
+            u64 bytes = 0;
+            for (const auto& region : regions) bytes += region.size;
+            scheduler->TraceCopy(bytes, regions.size(), __builtin_return_address(0));
+        }
         if (const vk::CommandBuffer c = Direct()) {
             c.copyBuffer(src, dst, regions);
             return;
@@ -1082,6 +1246,7 @@ public:
 
     void copyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+        Note(Scheduler::NoteBufferToImage);
         if (const vk::CommandBuffer c = Direct()) {
             c.copyBufferToImage(src, dst, layout, regions);
             return;
@@ -1094,6 +1259,7 @@ public:
 
     void copyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+        Note(Scheduler::NoteImageToBuffer);
         if (const vk::CommandBuffer c = Direct()) {
             c.copyImageToBuffer(src, layout, dst, regions);
             return;
@@ -1107,6 +1273,7 @@ public:
     void copyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout,
                    vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
+        Note(Scheduler::NoteCopyImage);
         if (const vk::CommandBuffer c = Direct()) {
             c.copyImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -1122,6 +1289,7 @@ public:
     void resolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                       vk::ImageLayout dst_layout,
                       vk::ArrayProxy<const vk::ImageResolve> const& regions) const {
+        Note(Scheduler::NoteResolve);
         if (const vk::CommandBuffer c = Direct()) {
             c.resolveImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -1137,6 +1305,7 @@ public:
     void clearColorImage(vk::Image image, vk::ImageLayout layout,
                          const vk::ClearColorValue& color,
                          vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+        Note(Scheduler::NoteClear);
         if (const vk::CommandBuffer c = Direct()) {
             c.clearColorImage(image, layout, color, ranges);
             return;
@@ -1149,11 +1318,13 @@ public:
 
     void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
                     u32 data) const {
+        Note(Scheduler::NoteFillUpdate);
         Record([=](vk::CommandBuffer c) { c.fillBuffer(buffer, offset, size, data); });
     }
 
     void updateBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
                       const void* data) const {
+        Note(Scheduler::NoteFillUpdate);
         if (const vk::CommandBuffer c = Direct()) {
             c.updateBuffer(buffer, offset, size, data);
             return;
@@ -1174,6 +1345,7 @@ public:
     void copyQueryPoolResults(vk::QueryPool pool, u32 first, u32 count, vk::Buffer dst,
                               vk::DeviceSize offset, vk::DeviceSize stride,
                               vk::QueryResultFlags flags) const {
+        Note(Scheduler::NoteQuery);
         Record([=](vk::CommandBuffer c) {
             c.copyQueryPoolResults(pool, first, count, dst, offset, stride, flags);
         });
