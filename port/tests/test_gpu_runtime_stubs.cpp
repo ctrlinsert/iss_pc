@@ -31,11 +31,13 @@ const char* runtime_file_user_dir() { return "."; }
 struct IssKarmaStatus;
 void runtime_karma_status(IssKarmaStatus*) { std::abort(); }
 const char* runtime_karma_compatibility_reason() { return ""; }
-void runtime_karma_load_begin() {}
+void runtime_gameplay_load_begin() {}
 void runtime_karma_request(int) { std::abort(); }
 void runtime_karma_set_enabled(int) {}
 int runtime_mouse_aim_installed() { return 0; }
 int runtime_pad_menu_keys_active() { return 0; }
+int runtime_pad_set_key_binds(const char*) { std::abort(); }
+int runtime_pad_key_binding(const char*, int, char*, size_t) { std::abort(); }
 // The shared overlay now links trophy callbacks; these tests still have no guest/save session.
 struct IssTrophyBackend;
 // The overlay registers its callback table at library load, before any guest exists.
@@ -47,3 +49,10 @@ void runtime_trophy_save_close(int) { std::abort(); }
 int runtime_trophy_save_mode_ready() { return 0; }
 }
 
+
+extern "C" const char* runtime_gameplay_problem(){return "";}
+extern "C" const char* runtime_power_wheel_diagnostic_reason(){return "not-attached";}
+
+// Built-in Smoke UI: renderer tests have no guest runtime.
+extern "C" int runtime_smoke_dash_status(void){return 0;}
+extern "C" void runtime_smoke_dash_set_enabled(int){std::abort();}

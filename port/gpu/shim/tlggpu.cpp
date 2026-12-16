@@ -500,9 +500,17 @@ extern "C" void tlggpu_overlay_notice(const char* text, float seconds) {
     TlgOverlay::Notice(text ? text : "", seconds);
 }
 
+extern "C" void tlggpu_bench_status(int state, float progress, const char* scene, const char* title) {
+    TlgOverlay::SetBench(state, progress, scene ? scene : "", title ? title : "");
+}
+
 extern "C" int tlggpu_overlay_captures_input(void) {
     return TlgOverlay::CapturesInput() ? 1 : 0;
 }
+
+// The power wheel's cutscene screenshot diagnostic (ISS_CUTSCENE_SHOT) is a renderer v2 feature; the
+// classic renderer has no screenshot path, so the request does nothing here (Windows needs the symbol).
+extern "C" void tlggpu_request_screenshot(void) {}
 
 extern "C" void tlggpu_input_settings(TlgGpuInputSettings* out) {
     const auto& s = TlgSettings::Get();
@@ -513,6 +521,7 @@ extern "C" void tlggpu_input_settings(TlgGpuInputSettings* out) {
     std::snprintf(out->key_map, sizeof(out->key_map), "%s", s.key_map.c_str());
     std::snprintf(out->menu_key_map, sizeof(out->menu_key_map), "%s", s.menu_key_map.c_str());
     std::snprintf(out->native_key_map, sizeof(out->native_key_map), "%s", s.native_key_map.c_str());
+    std::snprintf(out->key_binds, sizeof(out->key_binds), "%s", TlgSettings::KeyBinds().c_str());
 }
 
 extern "C" void tlggpu_mouse_pad_hud(int active, float x, float y, int touching, int clicking) {
