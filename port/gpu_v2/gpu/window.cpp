@@ -19,12 +19,17 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <objidl.h>
+
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
 #include "startup_loading.h"
 #pragma comment(lib, "gdiplus.lib")
 #endif
 #include <SDL3/SDL.h>
+namespace VideoCore {
+bool DumpReadbackDiagRing(); // buffer_cache.cpp: the readback recorder's last events (F9)
+void RequestDispatchDump();   // vk_rasterizer.cpp: ISS_DISPATCH_DUMP_ON_F9
+}
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "runtime_timeline.h"
@@ -428,6 +433,13 @@ bool WindowSDL::PollEvents() {
             continue;
         }
         if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+            // F9: write the readback recorder's last events (ISS_READBACK_DIAG_RING=1).
+            if (event.key.key == SDLK_F9) {
+                std::fprintf(stderr, "PERF_MARK key=F9 tick_ms=%llu\n",
+                             (unsigned long long)SDL_GetTicks());
+                VideoCore::DumpReadbackDiagRing();
+                VideoCore::RequestDispatchDump();
+            }
             // F10: a stutter mark in the timeline (and a visual capture when it is on).
             if (event.key.key == SDLK_F10) {
                 iss::timeline::Emit("user_stutter_mark", 0, 0, SDL_GetTicks());
