@@ -125,7 +125,7 @@ class Behaviour(unittest.TestCase):
             values = dict(line.split('=') for line in text.split())
             self.assertEqual(n.read(values), (2, 50))
         self.assertEqual(n.read({}), (0, 100))
-        self.assertEqual(n.read({'iss_native_output': '9', 'iss_native_percent': 'x'}), (0, 100))
+        self.assertEqual(n.read({'iss_native_output': '10', 'iss_native_percent': 'x'}), (0, 100))
         n.set_custom(0, 0)
 
     def test_texts_have_both_languages_and_equal_placeholders(self):

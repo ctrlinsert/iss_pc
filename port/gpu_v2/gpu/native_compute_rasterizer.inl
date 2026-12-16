@@ -20,7 +20,7 @@
 //    the command processor dispatches it through the full path (DispatchRecord) and keeps what
 //    BindResources resolved: pipeline, sampled textures, samplers, buffer slots (written ones
 //    too). Storage images, special buffers (but the flattened user data), texel buffers,
-//    feedback records and DMA reads are not taken.
+//    and DMA reads are not taken.
 
 namespace NativeCompute {
 namespace np = iss::native_passes;
@@ -92,6 +92,7 @@ struct Template {
     mutable std::atomic<u64> cache_generation{};
     u64 key{};
     bool has_samplers{};
+    bool feedback{}; ///< ISS_FEEDBACK_EARLY_SUBMIT: writes a feedback record (submit after it)
     u32 order{}; ///< learn order (ISS_NATIVE_COMPUTE_ROTATE)
 };
 
@@ -100,6 +101,8 @@ struct Tables {
     std::shared_mutex mutex;
     std::unordered_map<u64, const ComputePipeline*> shapes; ///< compute key -> first pipeline
     std::unordered_map<u64, std::shared_ptr<const Template>> templates;
+    /// A full table being dropped a few entries per learn (the command processor's only).
+    std::unordered_map<u64, std::shared_ptr<const Template>> dying;
 };
 static Tables& State() {
     static Tables tables;
@@ -182,6 +185,54 @@ struct Replay {
     std::array<u32, 3> dims{};
     bool barrier{};
 };
+
+// Descriptor moves of the dirty reads (native_compute_moves.h).
+using ReadMove = iss::compute_moves::ReadMove<vk::DescriptorBufferInfo>;
+using iss::compute_moves::ApplyReadMoves;
+using iss::compute_moves::ScanReadMove;
+
+// ISS_NATIVE_COMPUTE_DIRTY_INDEX: unset or 1 = the index (default); 0 = the previous scan of every
+// dispatch's buffers per move (fallback); check = the index, compared with the scans run on a copy
+// (logs NATIVE_COMPUTE_DIRTY_CHECK / NATIVE_COMPUTE_DIRTY_MISMATCH).
+enum class DirtyIndex { Off, On, Check };
+static DirtyIndex DirtyIndexMode() {
+    static const DirtyIndex mode = [] {
+        const char* p = std::getenv("ISS_NATIVE_COMPUTE_DIRTY_INDEX");
+        if (!p || !p[0]) return DirtyIndex::On;
+        if (std::strcmp(p, "check") == 0) return DirtyIndex::Check;
+        return std::strcmp(p, "0") == 0 ? DirtyIndex::Off : DirtyIndex::On;
+    }();
+    return mode;
+}
+
+static void CompareReadMoves(const std::vector<Replay>& got, const std::vector<Replay>& expected,
+                             size_t moves, const iss::compute_moves::Applied& applied) {
+    static u64 segments = 0, multi = 0, moved = 0, patches = 0, chained = 0, slots = 0,
+               mismatches = 0;
+    ++segments;
+    multi += moves > 1;
+    moved += moves;
+    patches += applied.patches;
+    chained += applied.chained;
+    for (size_t i = 0; i < got.size(); ++i)
+        for (u32 k = 0; k < got[i].t->buffers.size(); ++k) {
+            const u32 binding = got[i].t->buffers[k].binding;
+            ++slots;
+            if (got[i].infos[k] == expected[i].infos[k] &&
+                got[i].push.buf_offsets[binding] == expected[i].push.buf_offsets[binding])
+                continue;
+            if (++mismatches <= 16)
+                std::fprintf(stderr, "NATIVE_COMPUTE_DIRTY_MISMATCH dispatch=%zu buffer=%u\n", i, k);
+        }
+    if ((segments & 255) == 1 || mismatches == 1)
+        std::fprintf(stderr,
+                     "NATIVE_COMPUTE_DIRTY_CHECK segments=%llu multi_move=%llu moves=%llu "
+                     "patches=%llu chained=%llu slots=%llu mismatches=%llu\n",
+                     (unsigned long long)segments, (unsigned long long)multi,
+                     (unsigned long long)moved, (unsigned long long)patches,
+                     (unsigned long long)chained, (unsigned long long)slots,
+                     (unsigned long long)mismatches);
+}
 
 struct Rec {
     std::vector<Replay> replays;
@@ -412,7 +463,16 @@ static np::DrawResult Record(np::Segment& s, void* regs_ptr, u64 key, const u32*
             // Read first: an arena created or migrated after it changes the generation.
             const u64 arena_gen = cache.ArenaBindingGeneration();
             const auto arena = cache.PeekPublishedArena(address, u32(size));
-            if (!arena) return miss(MissBuffer);
+            if (!arena) {
+                // ISS_NATIVE_COMPUTE_PREFAULT (on by default from 2026-11-28; =0 turns it off):
+                // as the native passes do, ask the command processor to make the range resident.
+                // Without it, small CPU data that is only ever streamed stays out of the arena and
+                // its dispatches keep missing (intermittent ~20 FPS loss in heavy scenes).
+                // Effective state: off too where the queued ranges would never be processed.
+                if (VideoCore::g_iss_compute_prefault.load(std::memory_order_relaxed))
+                    NativePasses::QueueArenaMiss(address, size);
+                return miss(MissBuffer);
+            }
             range.buffer = arena.arena;
             range.offset = arena.offset;
             range.arena = true;
@@ -569,6 +629,8 @@ static void Report() {
 } // namespace NativeCompute
 
 bool Rasterizer::NativeComputeExecute(iss::native_passes::Segment& s, u64& tick, bool asc) {
+    // ISS_GUEST_SYNC_BARRIERS: packets of this native range were not seen by the command processor.
+    SCOPE_EXIT { NoteGuestSync(); };
     // ISS_CP_PATH_CYCLES: reported as rec_submit (the native recorder's phase, unused here).
     const iss::cp_path::Scope cp_path_scope{iss::cp_path::RecSubmit};
     using namespace NativeCompute;
@@ -738,14 +800,26 @@ bool Rasterizer::NativeComputeExecute(iss::native_passes::Segment& s, u64& tick,
         for (const auto& t : r->templates)
             for (const auto& cap : t->images) images |= bool(cap.id);
         for (const auto& a : r->ranges) gds |= a.gds;
-        on_compute = !images && dirty_reads.empty();
+        // GDS (counters the DMA engine copies on the graphics queue) stays on the graphics queue,
+        // as the comment above says; it was computed but not used.
+        // ISS_ASC_MIN_DISPATCHES=<n>: only segments of at least n dispatches go to the compute
+        // queue (small ones cost more in cross-queue waits and submissions than they overlap).
+        static const size_t min_dispatches = [] {
+            const char* p = std::getenv("ISS_ASC_MIN_DISPATCHES");
+            return p ? size_t(std::strtoull(p, nullptr, 10)) : size_t{0};
+        }();
+        on_compute = !images && !gds && dirty_reads.empty() &&
+                     s.draw_packets.size() >= min_dispatches;
         if (!on_compute) AscSegmentOnGraphics(images ? 0 : !dirty_reads.empty() ? 1 : 2);
     }
     if (asc && !on_compute) AscBeforeGraphicsWork(asc_vqid);
 
     // As Dispatch does before each dispatch.
     DrainDrawPipe(5);
-    SubmitFeedbackBatch(scheduler);
+    bool feedback = false;
+    for (const auto& t : r->templates) feedback |= t->feedback;
+    // As Dispatch: consecutive feedback writers share one submission.
+    if (!feedback) SubmitFeedbackBatch(scheduler);
     PeriodicSubmit(scheduler);
     scheduler.PopPendingOperations();
 
@@ -774,11 +848,19 @@ bool Rasterizer::NativeComputeExecute(iss::native_passes::Segment& s, u64& tick,
             return reject(RejectRead);
         }
     }
+    const DirtyIndex dirty_index = DirtyIndexMode();
+    boost::container::small_vector<ReadMove, 64> moves;
+    std::vector<Replay> scanned; // check mode: the scans' result
+    if (dirty_index == DirtyIndex::Check && !dirty_reads.empty()) scanned = r->replays;
     for (const Range* dirty : dirty_reads) {
         auto& a = const_cast<Range&>(*dirty);
         // Memory a dispatch of the segment also writes: the full path (it interleaves them).
         for (const auto& b : r->ranges)
-            if (b.written && Overlap(a, b)) return reject(RejectRead);
+            if (b.written && Overlap(a, b)) {
+                // Leave the recording as the scans would: the earlier moves applied.
+                if (!moves.empty()) ApplyReadMoves(r->replays, moves.data(), u32(moves.size()));
+                return reject(RejectRead);
+            }
         const u64 size = memory->ClampRangeSize(a.address, a.size);
         const auto [buffer, offset] = buffer_cache.ObtainBuffer(a.address, u32(size), false,
                                                                 a.formatted);
@@ -789,22 +871,30 @@ bool Rasterizer::NativeComputeExecute(iss::native_passes::Segment& s, u64& tick,
             const vk::Buffer old_handle = a.buffer->Handle();
             const u64 old_aligned = Common::AlignDown(a.offset, align);
             const u64 new_aligned = Common::AlignDown(offset, align);
-            for (auto& d : r->replays)
-                for (u32 k = 0; k < d.t->buffers.size(); ++k) {
-                    auto& info = d.infos[k];
-                    if (info.buffer != old_handle || info.offset != old_aligned ||
-                        info.range != a.size + (a.offset - old_aligned))
-                        continue;
-                    info = vk::DescriptorBufferInfo{buffer->Handle(), new_aligned,
-                                                    a.size + (offset - new_aligned)};
-                    d.push.buf_offsets[d.t->buffers[k].binding] = u8(offset - new_aligned);
-                }
+            const ReadMove move{
+                vk::DescriptorBufferInfo{old_handle, old_aligned, a.size + (a.offset - old_aligned)},
+                vk::DescriptorBufferInfo{buffer->Handle(), new_aligned,
+                                         a.size + (offset - new_aligned)},
+                u8(offset - new_aligned)};
+            // Nothing reads the dispatches' descriptors before the loop ends: the index applies
+            // the moves after it (or before a rejection above).
+            if (dirty_index == DirtyIndex::Off) {
+                ScanReadMove(r->replays, move);
+            } else {
+                moves.push_back(move);
+                if (dirty_index == DirtyIndex::Check) ScanReadMove(scanned, move);
+            }
             a.buffer = buffer;
             a.offset = offset;
             a.arena = false;
             ++c.upload_moved;
         }
         ++c.reads_uploaded;
+    }
+    if (!moves.empty()) {
+        const auto applied = ApplyReadMoves(r->replays, moves.data(), u32(moves.size()));
+        if (dirty_index == DirtyIndex::Check)
+            CompareReadMoves(r->replays, scanned, moves.size(), applied);
     }
     iss::cp_path::Switch(iss::cp_path::CsWrites);
     // A write resolving to CPU data uploaded first (on the graphics queue): the compute queue
@@ -948,6 +1038,7 @@ bool Rasterizer::NativeComputeExecute(iss::native_passes::Segment& s, u64& tick,
     // (Scheduler before-submit callback: AscFlush).
     for (size_t i = 0; i < s.draw_packets.size(); ++i) DebugState.IncDispatch();
     tick = scheduler.CurrentTick();
+    if (feedback && !on_compute) pending_feedback_tick = tick;
     ++c.executed;
     c.dispatches += s.draw_packets.size();
     if (asc) {
@@ -976,13 +1067,15 @@ void Rasterizer::NativeComputeLearn(u64 key, const ComputePipeline* pipeline,
         return;
     }
     const auto& stage = pipeline->GetStage(Shader::SwStage::Compute);
-    if (WritesFeedbackRecord(stage) || stage.uses_dma || !pipeline->UsesPushDescriptors())
-        return give_up(1);
+    if (stage.uses_dma || !pipeline->UsesPushDescriptors()) return give_up(1);
     for (const auto& cap : caps)
         if (cap.id && !cap.plain) return give_up(2);
 
     auto t = std::make_shared<Template>();
     t->pipeline = pipeline;
+    // Feedback writers stay native: refusing them here sent about 290 dispatches a frame to the
+    // full path with ISS_FEEDBACK_EARLY_SUBMIT on (p10run5), which cost more than the submit.
+    t->feedback = WritesFeedbackRecord(stage);
     for (const auto& res : stage.images) {
         if (res.NumBindings(stage) != 1) return give_up(2);
         const auto tsharp = res.GetSharp(stage);
@@ -1063,12 +1156,23 @@ void Rasterizer::NativeComputeLearn(u64 key, const ComputePipeline* pipeline,
     t->order = order;
     {
         std::unique_lock lock{tables.mutex};
-        if (tables.templates.size() >= 65536) tables.templates.clear();
+        if (tables.templates.size() >= 65536 && tables.dying.empty()) {
+            // Dropped a few per millisecond, as the material templates (all at once
+            // stalls the command processor; a thread of its own held the heap for seconds).
+            tables.dying.swap(tables.templates);
+        }
+        NativeMaterial::DropSome(tables.dying);
         tables.shapes.try_emplace(key, pipeline);
         tables.templates[t->key] = std::move(t);
     }
     ++c.learned;
-    {
+    // The first 256 only (ISS_NATIVE_COMPUTE_LOG=1: all): ~11000 a session written by the command
+    // processor, which waited in WriteFile on one for ~340 ms (2026-11-02).
+    static const bool log_all = [] {
+        const char* p = std::getenv("ISS_NATIVE_COMPUTE_LOG");
+        return p && p[0] == '1';
+    }();
+    if (log_all || order < 256) {
         std::fprintf(stderr,
                      "NATIVE_COMPUTE_TEMPLATE order=%u key=%llx program=%llx pgm_hash=%llx walker=%d "
                      "flat_words=%u buffers=%zu written=%u images=%zu samplers=%zu\n",

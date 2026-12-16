@@ -5,11 +5,17 @@
 #include <assert.h>
 #include <unistd.h>
 #include "../src/runtime_pad.c"
+#include "test_pad_audio_stubs.h"
 /* No power-switch backend in this mouse/touchpad test. */
 int runtime_power_wheel_gameplay(void){return 1;}
 void runtime_power_wheel_status(IssPowerWheelStatus *out){memset(out,0,sizeof(*out));}
+int runtime_menu_scene(void){return ISS_MENU_SCENE_GAMEPLAY;}
+void runtime_input_trace_flush(void){}
 void runtime_power_wheel_request(int index){(void)index;}
 void runtime_power_wheel_visual(int open,int choice){(void)open;(void)choice;}
+/* Availability diagnostics called by power_switch_input (runtime_pad.c). */
+const char *runtime_power_wheel_diagnostic_reason(void){return "test";}
+int runtime_mouse_aim_camera_live(void){return 1;}
 void tlggpu_power_wheel_settings(int *enabled,int keys[4],int *instant){
     *enabled=0;*instant=0;memset(keys,0,4*sizeof(*keys));
 }
@@ -39,6 +45,7 @@ uint64_t tlggpu_total_draws(void) { return 0; }
 void tlggpu_frame_counters(TlgGpuFrameCounters *out) { memset(out,0,sizeof(*out)); }
 int tlggpu_overlay_captures_input(void) { return 0; }
 void tlggpu_overlay_notice(const char *text, float seconds) { (void)text; (void)seconds; }
+void tlggpu_bench_status(int state, float progress, const char *scene, const char *title) { (void)state; (void)progress; (void)scene; (void)title; }
 void tlggpu_graffiti_guide(int force) { (void)force; }
 float tlggpu_sensor_aim_scale(void) { return 1.0f; }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
